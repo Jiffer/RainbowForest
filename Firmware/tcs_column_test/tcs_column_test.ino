@@ -1,27 +1,38 @@
 /*
-  tcs_column_test.ino -- Rainbow Forest v2, single-column bring-up
+  tcs_column_test.ino -- Rainbow Forest v2, single-column bring-up + color capture
 
   Hardware under test:
-    ESP32-DevKitC (classic ESP32-WROOM-32)
+    ESP32-DevKitC (classic ESP32-WROOM-32 / WROOM-32E)
     -> DFRobot DFR0576 I2C mux (TCA9548A, address 0x70)
        -> 7x DFRobot SEN0212 (TCS34725, address 0x29), one per mux port 0..6
     7 individual LED-enable lines, one GPIO per sensor.
 
-  What this does: proves the wiring. No WiFi, no OSC, no color classification yet.
+  What this does: proves the wiring, and captures colors so the ranges for each
+  note color can be worked out. No WiFi, no OSC, no classification yet.
   Open the serial monitor at 115200 baud, line ending "Newline", and type "?".
+
+  The old-hardware twin is isl_column_test: same commands (s r c k p x n ?) and the
+  same output layout, so captures from both can be compared directly.
 
   Arduino IDE setup:
     Board:           ESP32 Dev Module   (arduino-esp32 core 3.x)
     No extra libraries needed: Wire only. The TCS34725 is driven directly
     through its registers so the sensor stays behind a few small functions
     (tcsInit / tcsReadRaw) and can be swapped if the chip is discontinued.
+    rf_capture.h must sit next to this file (it is shared with isl_column_test).
 
   Row r (note C..B) lives on mux port r. Port 7 is unused.
+
+  LED behavior: like the old columns, each sensor's LED is lit only while that sensor
+  is being read ("flash mode", default). Use 'f 0' to leave every LED on instead
+  (needed if the LED wires are not connected yet: flashing then just wastes ~100 ms
+  per sensor).
 */
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <math.h>
+#include "rf_capture.h"
 
 // ------------------------------------------------------------------ pins
 // Classic ESP32-DevKitC (ESP32-WROOM-32).
@@ -57,13 +68,9 @@ static uint8_t g_gain  = 0x00;    // 0=1x 1=4x 2=16x 3=60x
 static bool    g_present[8];
 static uint8_t g_chipId[8];
 static bool    g_ledOn[NUM_ROWS];
+static bool    g_flash = true;    // LED lit only while its sensor is read
 static bool    g_continuous = false;
 static uint32_t g_lastRead  = 0;
-
-struct Sample {
-  uint16_t c, r, g, b;
-  bool ok;
-};
 
 // ------------------------------------------------------------------ mux
 // ch 0..7 selects one port; ch < 0 disconnects all ports.
@@ -114,7 +121,7 @@ static bool tcsInit() {
 
 // Mux port must already be selected. The sensor free-runs after tcsInit(),
 // so this returns the most recently completed integration.
-static bool tcsReadRaw(Sample &s) {
+static bool tcsReadRaw(RfSample &s) {
   uint8_t b[8];
   s.ok = tcsRead(REG_CDATAL, b, 8);
   if (!s.ok) return false;
@@ -122,6 +129,7 @@ static bool tcsReadRaw(Sample &s) {
   s.r = (uint16_t)(b[2] | (b[3] << 8));
   s.g = (uint16_t)(b[4] | (b[5] << 8));
   s.b = (uint16_t)(b[6] | (b[7] << 8));
+  s.hasC = true;
   return true;
 }
 
@@ -141,22 +149,6 @@ static const char *gainName() {
   }
 }
 
-// Hue in degrees from raw R,G,B (same formula family as the original firmware's rgbToHsv).
-// Returns NAN when there is no chroma.
-static float hueDeg(float r, float g, float b) {
-  float mx = fmaxf(r, fmaxf(g, b));
-  float mn = fminf(r, fminf(g, b));
-  float d = mx - mn;
-  if (d < 1e-6f || mx <= 0.0f) return NAN;
-  float h;
-  if (mx == r)      h = (g - b) / d;
-  else if (mx == g) h = 2.0f + (b - r) / d;
-  else              h = 4.0f + (r - g) / d;
-  h *= 60.0f;
-  if (h < 0.0f) h += 360.0f;
-  return h;
-}
-
 // ------------------------------------------------------------------ LEDs
 // SEN0212 LED pad is active-high and ON when left unconnected, so:
 //   on  -> release the pin (INPUT, floating)
@@ -171,6 +163,47 @@ static void ledSet(uint8_t row, bool on) {
     digitalWrite(LED_PINS[row], LOW);
   }
   g_ledOn[row] = on;
+}
+
+// Resting state: dark in flash mode, lit otherwise.
+static void ledsIdle() {
+  for (uint8_t i = 0; i < NUM_ROWS; i++) ledSet(i, !g_flash);
+}
+
+// ------------------------------------------------------------------ hooks used by rf_capture.h
+const char *hwName() { return "tcs"; }
+uint8_t hwDefaultReads() { return 5; }
+
+bool hwRowPresent(uint8_t row) { return row < NUM_ROWS && g_present[row]; }
+
+bool hwSaturated(const RfSample &s) { return s.c >= maxCount() - 8; }
+
+// Average of nReads from one sensor. In flash mode the LED is lit for the whole burst, after
+// waiting two full integrations so the first result is not a mix of dark and lit.
+bool hwReadRow(uint8_t row, RfSample &out, uint8_t nReads) {
+  out.ok = false;
+  if (!hwRowPresent(row) || !muxSelect(row)) return false;
+  if (g_flash) {
+    ledSet(row, true);
+    delay((uint32_t)(integrationMs() * 2.0f) + 5);
+  }
+  uint32_t c = 0, r = 0, g = 0, b = 0;
+  uint8_t got = 0;
+  for (uint8_t i = 0; i < nReads; i++) {
+    if (i) delay((uint32_t)integrationMs() + 2);      // wait for a fresh integration
+    RfSample s;
+    if (tcsReadRaw(s)) { c += s.c; r += s.r; g += s.g; b += s.b; got++; }
+  }
+  if (g_flash) ledSet(row, false);
+  muxSelect(-1);
+  if (!got) return false;
+  out.c = (c + got / 2) / got;
+  out.r = (r + got / 2) / got;
+  out.g = (g + got / 2) / got;
+  out.b = (b + got / 2) / got;
+  out.hasC = true;
+  out.ok = true;
+  return true;
 }
 
 // ------------------------------------------------------------------ actions
@@ -235,59 +268,68 @@ static void applySettings() {
 
 static void readAll() {
   uint32_t t0 = millis();
-  Sample s[NUM_ROWS];
+  RfSample s[NUM_ROWS];
   for (uint8_t row = 0; row < NUM_ROWS; row++) {
     s[row].ok = false;
-    if (g_present[row] && muxSelect(row)) tcsReadRaw(s[row]);
+    if (g_present[row]) hwReadRow(row, s[row], 1);
   }
-  muxSelect(-1);
   uint32_t dt = millis() - t0;
 
-  Serial.printf("--- read all (%lu ms for %d ports) ---\n", (unsigned long)dt, NUM_ROWS);
-  uint32_t sat = maxCount() - 8;
+  Serial.printf("--- read all (%lu ms for %d ports, LED %s) ---\n", (unsigned long)dt, NUM_ROWS, g_flash ? "flash" : "manual");
   for (uint8_t row = 0; row < NUM_ROWS; row++) {
     if (!s[row].ok) {
       Serial.printf("row %u | %s\n", row, g_present[row] ? "READ FAILED" : "absent");
       continue;
     }
-    float c = s[row].c ? (float)s[row].c : 1.0f;
-    float h = hueDeg(s[row].r, s[row].g, s[row].b);
-    Serial.printf("row %u | C %5u R %5u G %5u B %5u | r/c %.2f g/c %.2f b/c %.2f | hue ",
-                  row, s[row].c, s[row].r, s[row].g, s[row].b,
-                  s[row].r / c, s[row].g / c, s[row].b / c);
-    if (isnan(h)) Serial.print("  -- "); else Serial.printf("%5.1f", h);
-    Serial.printf(" | LED %s%s\n", g_ledOn[row] ? "on " : "off", s[row].c >= sat ? " | SATURATED" : "");
+    char tail[40];
+    snprintf(tail, sizeof(tail), "%s%s",
+             g_flash ? "" : (g_ledOn[row] ? " | LED on" : " | LED off"),
+             hwSaturated(s[row]) ? " | SATURATED" : "");
+    rfPrintSample(row, s[row], tail);
   }
 }
 
 static void printHelp() {
-  Serial.println(
+  Serial.print(
     "commands (end with Enter):\n"
     "  s            scan mux + sensors\n"
     "  r            read all 7 once\n"
-    "  c            toggle continuous read (4 Hz)\n"
-    "  l <n|a> <0|1>  LED row n (0-6) or all, 0=off 1=on     e.g. 'l 3 0', 'l a 1'\n"
+    "  c            toggle continuous read\n"
+    "  f <0|1>      LED mode: 1 = flash each LED only while its sensor is read (default),\n"
+    "               0 = leave LEDs as they are (all on unless set with 'l')\n"
+    "  l <n|a> <0|1>  LED row n (0-6) or all, 0=off 1=on (switches to manual LED mode)\n"
     "  g <0-3>      gain 1x / 4x / 16x / 60x\n"
-    "  t <ms>       integration time, 2.4 - 614 ms\n"
-    "  ?            this help");
+    "  t <ms>       integration time, 2.4 - 614 ms\n");
+  Serial.print(RF_HELP_CAPTURE);
+  Serial.println("  ?            this help");
 }
 
 static void handleLine(const char *line) {
-  char cmd = line[0];
-  switch (cmd) {
+  if (rfHandleCommon(line)) return;
+  switch (line[0]) {
     case 's': scanBus(); initAll(); break;
     case 'r': readAll(); break;
     case 'c':
       g_continuous = !g_continuous;
       Serial.printf("continuous %s\n", g_continuous ? "on" : "off");
       break;
+    case 'f': {
+      int v = -1;
+      if (sscanf(line + 1, " %d", &v) != 1 || (v != 0 && v != 1)) { Serial.println("usage: f <0|1>"); break; }
+      g_flash = (v == 1);
+      if (g_flash) ledsIdle();
+      else for (uint8_t i = 0; i < NUM_ROWS; i++) ledSet(i, true);
+      Serial.printf("LED mode: %s\n", g_flash ? "flash while reading" : "manual (all on)");
+      break;
+    }
     case 'l': {
       char which = 0; int v = 0;
       if (sscanf(line + 1, " %c %d", &which, &v) != 2 || (v != 0 && v != 1)) { Serial.println("usage: l <0-6|a> <0|1>"); break; }
+      g_flash = false;
       if (which == 'a') { for (uint8_t i = 0; i < NUM_ROWS; i++) ledSet(i, v == 1); }
       else if (which >= '0' && which <= '6') ledSet(which - '0', v == 1);
       else { Serial.println("row must be 0-6 or a"); break; }
-      Serial.println("ok");
+      Serial.println("ok (LED mode is now manual; 'f 1' returns to flashing)");
       break;
     }
     case 'g': {
@@ -317,36 +359,25 @@ void setup() {
   Serial.begin(115200);
   delay(800);   // let the USB-serial bridge settle so the banner is not lost
 
-  for (uint8_t i = 0; i < NUM_ROWS; i++) ledSet(i, true);   // default state: all LEDs on
+  ledsIdle();
 
   muxReset();
   Wire.begin(PIN_SDA, PIN_SCL);
   Wire.setClock(I2C_HZ);
   Wire.setTimeOut(50);   // ms; a dead port must not stall the loop
 
-  Serial.println("\nRainbow Forest v2 -- column bring-up");
+  Serial.println("\nRainbow Forest v2 -- column bring-up (TCS34725)");
   scanBus();
   initAll();
   printHelp();
 }
 
 void loop() {
-  static char line[32];
-  static uint8_t len = 0;
-  while (Serial.available()) {
-    int ch = Serial.read();
-    if (ch < 0 || ch == '\r') continue;
-    if (ch == '\n') {
-      line[len] = 0;
-      if (len) handleLine(line);
-      len = 0;
-    } else if (len < sizeof(line) - 1) {
-      line[len++] = (char)ch;
-    }
-  }
+  rfPollSerial(handleLine);
 
+  // In flash mode a full read already takes ~1 s, so this runs back to back.
   if (g_continuous && millis() - g_lastRead >= 250) {
-    g_lastRead = millis();
     readAll();
+    g_lastRead = millis();
   }
 }
